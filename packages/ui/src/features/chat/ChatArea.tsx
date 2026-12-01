@@ -8,6 +8,7 @@ interface Message {
   content: string;
   isTyping?: boolean;
   isTool?: boolean;
+  isThought?: boolean;
 }
 
 interface ChatAreaProps {
@@ -65,6 +66,21 @@ const ToolCard: React.FC<{
   }
 };
 
+const ThoughtCard: React.FC<{ msg: Message }> = ({ msg }) => {
+  const { t } = useI18n();
+
+  return (
+    <div className="thought-card-container">
+      <div className="thought-card-header">
+        <span>💭 {t('chat.agentThought', 'Thinking')}</span>
+      </div>
+      <div className="thought-card-body message-content">
+        {renderMarkdown(msg.content)}
+      </div>
+    </div>
+  );
+};
+
 const ToolGroupCard: React.FC<{
   groupId: string;
   items: Message[];
@@ -77,7 +93,10 @@ const ToolGroupCard: React.FC<{
 }> = ({ groupId, items, isExpanded, onToggleGroup, expandedTools, onToggleTool, isGenerating, isLatestGroup }) => {
   const { t } = useI18n();
 
-  const hasRunning = items.some((item) => {
+  const toolItems = items.filter((item) => item.isTool);
+  const toolStepCount = toolItems.length;
+
+  const hasRunning = toolItems.some((item) => {
     try {
       const data = JSON.parse(item.content);
       return data.status !== 'completed' && data.status !== 'failed';
@@ -99,7 +118,7 @@ const ToolGroupCard: React.FC<{
         <div className="tool-group-title">
           <span>{t('chat.toolProcess', '🛠️ Tool Execution Steps')}</span>
           <span style={{ fontSize: '0.75rem', fontWeight: 400, color: 'var(--text-secondary)' }}>
-            {t('chat.toolSteps', '({count} steps · {status})', { count: items.length, status: statusText })}
+            {t('chat.toolSteps', '({count} steps · {status})', { count: toolStepCount, status: statusText })}
           </span>
         </div>
         <span className="tool-group-action-hint">
@@ -110,6 +129,10 @@ const ToolGroupCard: React.FC<{
       {isExpanded && (
         <div className="tool-group-body">
           {items.map((msg) => {
+            if (msg.isThought) {
+              return <ThoughtCard key={msg.id} msg={msg} />;
+            }
+
             let isToolExpanded = expandedTools[msg.id];
             if (isToolExpanded === undefined) {
               try {
@@ -131,7 +154,7 @@ const ToolGroupCard: React.FC<{
           })}
           {items.length > 1 && (
             <div className="tool-group-footer" onClick={onToggleGroup}>
-              <span>{t('chat.toolFooterSummary', '🛠️ Tool Execution Steps ({count} steps · {status})', { count: items.length, status: statusText })}</span>
+              <span>{t('chat.toolFooterSummary', '🛠️ Tool Execution Steps ({count} steps · {status})', { count: toolStepCount, status: statusText })}</span>
               <span className="tool-group-footer-btn">{t('chat.toolFooterFold', '▲ Collapse')}</span>
             </div>
           )}
@@ -174,7 +197,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({ messages, chatPanelRef, isGe
   let currentGroupItems: Message[] = [];
 
   messages.forEach((msg) => {
-    if (msg.isTool) {
+    if (msg.isTool || msg.isThought) {
       currentGroupItems.push(msg);
     } else {
       if (currentGroupItems.length > 0) {
@@ -207,6 +230,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({ messages, chatPanelRef, isGe
           const isLatestGroup = index === lastGroupIndex;
 
           const hasUnfinished = items.some((m) => {
+            if (!m.isTool) return false;
             try {
               const data = JSON.parse(m.content);
               return data.status !== 'completed' && data.status !== 'failed';

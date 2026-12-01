@@ -25,6 +25,7 @@ export const zh: Record<string, string> = {
   'chat.toolStatusRunning': '正在执行...',
   'chat.toolStatusSuccess': '执行成功',
   'chat.toolStatusFailed': '执行失败: {error}',
+  'chat.agentThought': '思考过程',
 
   'footer.tokenUsage': 'Token 消耗: {total} Tokens (输入: {prompt} | 缓存: {cached} | 输出: {completion})',
   'footer.tokenUsageShort': 'Token: {total}',

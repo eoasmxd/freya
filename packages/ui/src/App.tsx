@@ -33,6 +33,7 @@ interface Message {
   content: string;
   isTyping?: boolean;
   isTool?: boolean;
+  isThought?: boolean;
 }
 
 interface BillingInfo {
@@ -205,7 +206,7 @@ function ChatApp() {
           } else if (eventName === 'server:delta') {
             setMessages((prev) => {
               const lastMsg = prev[prev.length - 1];
-              if (lastMsg && lastMsg.role === 'assistant' && lastMsg.isTyping && !lastMsg.isTool) {
+              if (lastMsg && lastMsg.role === 'assistant' && lastMsg.isTyping && !lastMsg.isTool && !lastMsg.isThought) {
                 return [
                   ...prev.slice(0, -1),
                   { ...lastMsg, content: lastMsg.content + data.text }
@@ -229,6 +230,26 @@ function ChatApp() {
               totalTokens: data.totalTokens,
               cachedPromptTokens: data.cachedPromptTokens,
               cost: data.cost
+            });
+          } else if (eventName === 'server:agent_thought') {
+            const thoughtText = typeof data?.content === 'string' ? data.content.trim() : '';
+            if (!thoughtText) return;
+            const thoughtId = data?.turn !== undefined && data?.timestamp !== undefined
+              ? `thought-${data.turn}-${data.timestamp}`
+              : `thought-${generateId()}`;
+            setMessages((prev) => {
+              if (prev.some((msg) => msg.id === thoughtId)) {
+                return prev;
+              }
+              return [
+                ...prev,
+                {
+                  id: thoughtId,
+                  role: 'assistant',
+                  content: thoughtText,
+                  isThought: true
+                }
+              ];
             });
           } else if (eventName === 'server:tool_status') {
             const toolCallId = data.toolCallId;
