@@ -25,6 +25,7 @@ export const en: Record<string, string> = {
   'chat.toolStatusRunning': 'Executing...',
   'chat.toolStatusSuccess': 'Succeeded',
   'chat.toolStatusFailed': 'Failed: {error}',
+  'chat.agentThought': 'Thinking',
 
   'footer.tokenUsage': 'Tokens: {total} (Prompt: {prompt} | Cached: {cached} | Output: {completion})',
   'footer.tokenUsageShort': 'Tokens: {total}',

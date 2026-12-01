@@ -124,10 +124,26 @@ export class FreyaAgentExecutor {
       lastLlmMessage = replyMessage;
 
       if (replyMessage.toolCalls && replyMessage.toolCalls.length > 0) {
+        const currentTurn = turnCount;
         for (const tc of replyMessage.toolCalls) {
           executedToolNames.add(tc.name);
         }
         await this.sessionManager.appendMessage(sessionId, replyMessage);
+
+        const thoughtContent = typeof replyMessage.content === 'string'
+          ? replyMessage.content.trim()
+          : '';
+        if (thoughtContent) {
+          this.context.eventBus.emit('agent:thought', {
+            sessionId,
+            turn: currentTurn,
+            content: thoughtContent,
+            toolCallIds: replyMessage.toolCalls.map((tc: any) => tc.id),
+            toolNames: replyMessage.toolCalls.map((tc: any) => tc.name),
+            timestamp: replyMessage.timestamp
+          });
+        }
+
         const toolPromises = replyMessage.toolCalls.map(async (toolCall: any) => {
           const tool = tools.get(toolCall.name);
           if (!tool) {
@@ -147,6 +163,7 @@ export class FreyaAgentExecutor {
             this.context.logger.error(`[FreyaAgentExecutor] Failed to parse tool arguments: ${toolCall.arguments}`, parseErr);
             this.context.eventBus.emit('tool:status', {
               sessionId,
+              turn: currentTurn,
               toolCallId: toolCall.id,
               toolName: toolCall.name,
               status: 'failed',
@@ -166,6 +183,7 @@ export class FreyaAgentExecutor {
           args.__sessionId = sessionId;
           this.context.eventBus.emit('tool:status', {
             sessionId,
+            turn: currentTurn,
             toolCallId: toolCall.id,
             toolName: toolCall.name,
             status: 'running',
@@ -192,6 +210,7 @@ export class FreyaAgentExecutor {
 
             this.context.eventBus.emit('tool:status', {
               sessionId,
+              turn: currentTurn,
               toolCallId: toolCall.id,
               toolName: toolCall.name,
               status: 'completed',
@@ -212,6 +231,7 @@ export class FreyaAgentExecutor {
           } catch (err: any) {
             this.context.eventBus.emit('tool:status', {
               sessionId,
+              turn: currentTurn,
               toolCallId: toolCall.id,
               toolName: toolCall.name,
               status: 'failed',

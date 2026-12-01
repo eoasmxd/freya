@@ -131,6 +131,14 @@ export class FreyaConnectionManager {
       }));
     });
 
+    this.eventBus.on('agent:thought', (payload: { sessionId: string;[key: string]: any }) => {
+      this.broadcastToSession(payload.sessionId, 'connection:event', (connId) => ({
+        connectionId: connId,
+        event: 'server:agent_thought',
+        data: payload
+      }));
+    });
+
     this.eventBus.on('session:billing:update', (payload: { sessionId: string;[key: string]: any }) => {
       this.broadcastToSession(payload.sessionId, 'connection:event', (connId) => ({
         connectionId: connId,

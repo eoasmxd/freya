@@ -565,6 +565,42 @@
   line-height: 1.45;
 }
 
+/* 思考过程卡片 */
+/* Agent thought card */
+.thought-card-container {
+  margin: 0.45rem 0;
+  padding: 0.55rem 0.85rem;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.018);
+  border: 1px solid rgba(255, 255, 255, 0.04);
+  border-left: 2px solid rgba(148, 163, 184, 0.45);
+  flex-shrink: 0;
+}
+
+.thought-card-header {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: 0.3rem;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.thought-card-body {
+  font-size: 0.84rem;
+  line-height: 1.55;
+  color: #cbd5e1;
+}
+
+.thought-card-body p {
+  margin: 0 0 0.4rem 0;
+}
+
+.thought-card-body p:last-child {
+  margin: 0;
+}
+
 .cursor-typing::after {
   content: '▋';
   display: inline-block;
