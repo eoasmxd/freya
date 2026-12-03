@@ -27,6 +27,7 @@ export interface SessionIndex {
     cost?: number;
     toolboxIdleRounds?: Record<string, number>;
     ephemeral?: boolean;
+    workspaceId?: string;
 }
 
 /**

@@ -40,6 +40,16 @@ export interface FreyaPaths {
    * Agent dedicated file read/write workspace (defaults to ~/.freya/workspace, overridable by config)
    */
   workspaceDir: string;
+  /**
+   * 只读源码检索根目录（由内核解析，禁用时为 undefined）
+   * Read-only source code root directory (resolved by core; undefined when disabled)
+   */
+  srcDir?: string;
+  /**
+   * 只读文档检索根目录（由内核解析，禁用时为 undefined）
+   * Read-only documentation root directory (resolved by core; undefined when disabled)
+   */
+  docDir?: string;
 }
 
 export interface ConnectionInfo {

@@ -26,6 +26,7 @@ import { FreyaWebContainer } from './web/web-container.js';
 import { FreyaConfigApi } from './config/config-api.js';
 import { FREYA_APP } from './utils/paths.js';
 import { FreyaMcpManager } from './mcp/mcp-manager.js';
+import { FreyaWorkspaceManager } from './workspace/workspace-manager.js';
 
 /**
  * Freya 核心微内核，负责协调各子系统启动与关闭
@@ -44,23 +45,29 @@ export class FreyaKernel {
   private connectionManager?: FreyaConnectionManager;
   private channelRegistry?: FreyaChannelRegistry;
   private mcpManager!: FreyaMcpManager;
+  private workspaceManager?: FreyaWorkspaceManager;
 
   async start(): Promise<void> {
+    const logger = new FreyaLogger();
+    const toolRegistry = new FreyaToolRegistry();
+    const skillRegistry = new FreyaSkillRegistry();
+    this.workspaceManager = new FreyaWorkspaceManager(logger);
+    this.sessionManager = new FreyaSessionManager(toolRegistry, skillRegistry, this.workspaceManager);
+    this.context = new DefaultFreyaContext(this.sessionManager, this.workspaceManager);
     const ctx = this.context;
 
-    ctx.logger = new FreyaLogger();
+    ctx.logger = logger;
     ctx.logger.info('Starting Freya core service...');
     ctx.eventBus = new FreyaEventBus();
 
+    toolRegistry.setContext(ctx);
     const configSchemaRegistry = new FreyaConfigSchemaRegistry();
-    const toolRegistry = new FreyaToolRegistry(ctx);
     const llmRegistry = new FreyaLLMRegistry(ctx);
     const promptRegistry = new FreyaPromptRegistry(ctx);
 
     const commandRegistry = new FreyaCommandRegistry(ctx);
     this.channelRegistry = new FreyaChannelRegistry();
     const pluginRegistry = new FreyaPluginRegistry(toolRegistry, llmRegistry, this.channelRegistry);
-    const skillRegistry = new FreyaSkillRegistry();
 
     const promptManager = new FreyaPromptManager(promptRegistry, ctx);
     this.pluginManager = new FreyaPluginManager(configSchemaRegistry, commandRegistry, promptRegistry);
@@ -94,7 +101,8 @@ export class FreyaKernel {
     ctx.llm = new FreyaLLMProxy(llmRegistry, ctx);
     this.billingService = new FreyaBillingService(ctx, llmRegistry);
 
-    this.sessionManager = new FreyaSessionManager(toolRegistry, skillRegistry);
+    this.workspaceManager.start();
+
     await this.sessionManager.load(ctx, promptRegistry);
 
     this.connectionManager = new FreyaConnectionManager(ctx.eventBus, ctx.logger);
@@ -150,7 +158,7 @@ export class FreyaKernel {
 
     if (this.channelRegistry) {
       if (webEnabled && this.webContainer) {
-        this.wsChannel = new FreyaWsChannel();
+        this.wsChannel = new FreyaWsChannel(undefined, this.workspaceManager);
         this.webContainer.registerUpgrade('/ws', (req, socket, head) => {
           this.wsChannel?.handleUpgrade(req, socket, head);
         }, { auth: true });
@@ -185,6 +193,7 @@ export class FreyaKernel {
     await this.cliChannel?.stop(this.context);
     await this.wsChannel?.stop();
     await this.webContainer?.stop();
+    this.workspaceManager?.stop();
     this.context.logger.info('Freya core service stopped.');
   }
 }

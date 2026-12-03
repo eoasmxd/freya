@@ -73,4 +73,43 @@ export function areThreePathsDistinct(): boolean {
   return app !== launch && launch !== home && app !== home;
 }
 
+function resolveOptionalScopeDir(
+  envValue: string | undefined,
+  defaultPath: string,
+  launchDir: string
+): string | undefined {
+  if (envValue === undefined) {
+    return defaultPath;
+  }
+  const trimmed = envValue.trim();
+  if (trimmed === '' || trimmed.toLowerCase() === 'false') {
+    return undefined;
+  }
+  return path.isAbsolute(trimmed) ? trimmed : path.resolve(launchDir, trimmed);
+}
+
+/**
+ * 解析全局只读源码目录路径，显式禁用时返回 undefined
+ * Resolve global read-only source code directory path; returns undefined when explicitly disabled
+ */
+export function resolveSrcDir(): string | undefined {
+  return resolveOptionalScopeDir(
+    process.env.FREYA_FS_SRC,
+    path.join(FREYA_APP, 'src'),
+    FREYA_LAUNCH
+  );
+}
+
+/**
+ * 解析全局只读文档目录路径，显式禁用时返回 undefined
+ * Resolve global read-only documentation directory path; returns undefined when explicitly disabled
+ */
+export function resolveDocDir(): string | undefined {
+  return resolveOptionalScopeDir(
+    process.env.FREYA_FS_DOC,
+    path.join(FREYA_APP, 'doc'),
+    FREYA_LAUNCH
+  );
+}
+
 

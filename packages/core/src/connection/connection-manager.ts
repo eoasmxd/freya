@@ -50,6 +50,7 @@ export class FreyaConnectionManager {
       defaultLanguage?: string;
       toolboxes?: string[];
       skillId?: string;
+      workspaceId?: string;
     }) => {
       this.bindSession(payload.connectionId, payload.defaultSessionId, payload, false);
       const record = this.connections.get(payload.connectionId)!;
@@ -73,7 +74,8 @@ export class FreyaConnectionManager {
         channelType: payload.channelType || record.channelType,
         defaultLanguage: payload.defaultLanguage || record.language,
         toolboxes: payload.toolboxes,
-        skillId: payload.skillId
+        skillId: payload.skillId,
+        workspaceId: payload.workspaceId
       });
     });
 

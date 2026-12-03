@@ -58,43 +58,23 @@ async function isBinaryFile(filePath: string): Promise<boolean> {
 }
 
 /**
- * 解析作用域实际物理路径，返回 null 表示显式禁用
- * Resolve actual physical path of scope; returns null if explicitly disabled
- */
-function resolveScopeBase(envValue: string | undefined, defaultPath: string, launchDir: string): string | null {
-  if (envValue === undefined) {
-    return defaultPath;
-  }
-  const trimmed = envValue.trim();
-  if (trimmed === '' || trimmed.toLowerCase() === 'false') {
-    return null;
-  }
-  return path.isAbsolute(trimmed) ? trimmed : path.resolve(launchDir, trimmed);
-}
-
-/**
  * 获取当前激活的作用域列表与描述文本
  * Get list of currently active scopes and description text
  */
-function getActiveScopesInfo(): { scopes: string[]; description: string } {
+function getActiveScopesInfo(ctx?: FreyaContext): { scopes: string[]; description: string } {
   const scopes = ['workspace'];
   const descParts = ['default to "workspace" sandbox'];
 
-  const srcVal = process.env.FREYA_FS_SRC;
-  const isSrcDisabled = srcVal !== undefined && (srcVal.trim() === '' || srcVal.trim().toLowerCase() === 'false');
-  if (!isSrcDisabled) {
+  if (ctx?.paths.srcDir) {
     scopes.push('src');
     descParts.push('support "src" source code');
   }
 
-  const docVal = process.env.FREYA_FS_DOC;
-  const isDocDisabled = docVal !== undefined && (docVal.trim() === '' || docVal.trim().toLowerCase() === 'false');
-  if (!isDocDisabled) {
+  if (ctx?.paths.docDir) {
     scopes.push('doc');
     descParts.push('support "doc" documentation');
   }
 
-  // 读取作用域描述
   const description = `Read scope (optional, ${descParts.join(', ')})`;
   return { scopes, description };
 }
@@ -110,9 +90,9 @@ export function getSafePath(ctx: FreyaContext, relativePath: string, scope?: str
   if (targetScope === 'workspace') {
     baseAbs = ctx.paths.workspaceDir;
   } else if (targetScope === 'src') {
-    baseAbs = resolveScopeBase(process.env.FREYA_FS_SRC, path.join(ctx.paths.appRoot, 'src'), ctx.paths.launchDir);
+    baseAbs = ctx.paths.srcDir ?? null;
   } else if (targetScope === 'doc') {
-    baseAbs = resolveScopeBase(process.env.FREYA_FS_DOC, path.join(ctx.paths.appRoot, 'doc'), ctx.paths.launchDir);
+    baseAbs = ctx.paths.docDir ?? null;
   }
 
   if (!baseAbs) {
@@ -971,7 +951,7 @@ export class ListDirectoryTool implements FreyaTool {
   constructor(private ctx?: FreyaContext) { }
 
   getDefinition(): ToolDefinition {
-    const { scopes, description } = getActiveScopesInfo();
+    const { scopes, description } = getActiveScopesInfo(this.ctx);
     return {
       name: 'fs_list_directory',
       // 列出指定目录内容
@@ -1041,7 +1021,7 @@ export class ReadFileTool implements FreyaTool {
   constructor(private ctx?: FreyaContext) { }
 
   getDefinition(): ToolDefinition {
-    const { scopes, description } = getActiveScopesInfo();
+    const { scopes, description } = getActiveScopesInfo(this.ctx);
     return {
       name: 'fs_read_file',
       // 读取指定文本文件
@@ -1139,7 +1119,7 @@ export class ReadAttachmentTool implements FreyaTool {
   constructor(private ctx?: FreyaContext) { }
 
   getDefinition(): ToolDefinition {
-    const { scopes, description } = getActiveScopesInfo();
+    const { scopes, description } = getActiveScopesInfo(this.ctx);
     return {
       name: 'fs_read_attachment',
       // 读取媒体文件为附件
@@ -1351,7 +1331,7 @@ export class FindFileTool implements FreyaTool {
   constructor(private ctx?: FreyaContext) { }
 
   getDefinition(): ToolDefinition {
-    const { scopes, description } = getActiveScopesInfo();
+    const { scopes, description } = getActiveScopesInfo(this.ctx);
     return {
       name: 'fs_find_file',
       description: 'Recursively find files matching a glob pattern (e.g. "*.ts", "**/*.md", "*config*") within the specified scope. By default ignores dependency/VCS directories (.git, node_modules, __pycache__, .venv); set includeIgnored=true to search them as well. Returns relative paths ready for fs_read_file.',
@@ -1450,7 +1430,7 @@ export class SearchTextTool implements FreyaTool {
   constructor(private ctx?: FreyaContext) { }
 
   getDefinition(): ToolDefinition {
-    const { scopes, description } = getActiveScopesInfo();
+    const { scopes, description } = getActiveScopesInfo(this.ctx);
     return {
       name: 'fs_search_text',
       description: 'Fast grep-like search for text or regular expressions across files in a directory or a single file. Automatically skips binary/media files, files over 2MB, and by default skips dependency/VCS directories (.git, node_modules, __pycache__, .venv) unless includeIgnored=true. Returns "path:line: content" matches ready for fs_read_file.',

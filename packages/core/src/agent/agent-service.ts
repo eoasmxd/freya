@@ -1,6 +1,6 @@
-import type { ChannelMessage, ILLMService, LLMMessage, FreyaAttachment } from '@eoasmxd/freya-sdk';
+import type { ChannelMessage, ConnectionInfo, ILLMService, LLMMessage, FreyaAttachment } from '@eoasmxd/freya-sdk';
 import { FreyaCommandExecutor } from '../command/command-executor.js';
-import { currentConnectionStorage, type DefaultFreyaContext } from '../context.js';
+import { runInExecutionContext, type DefaultFreyaContext } from '../context.js';
 import type { FreyaPromptRegistry } from '../prompt/prompt-registry.js';
 import { FreyaSessionManager } from '../session/session-manager.js';
 import type { FreyaAgentExecutor } from './agent-executor.js';
@@ -91,12 +91,15 @@ export class FreyaAgentService {
   }
 
   async run(message: ChannelMessage): Promise<void> {
-    const connInfo = {
+    const connInfo: ConnectionInfo = {
       connectionId: message.connectionId,
       channelType: message.channelType,
       language: message.defaultLanguage || 'en'
     };
-    return currentConnectionStorage.run(connInfo, () => this.executeRun(message));
+    return runInExecutionContext(
+      { sessionId: message.sessionId, connection: connInfo },
+      () => this.executeRun(message)
+    );
   }
 
   private async executeRun(message: ChannelMessage): Promise<void> {
@@ -106,7 +109,8 @@ export class FreyaAgentService {
       const session = await this.sessionManager.getOrCreate(message.sessionId, {
         ephemeral: message.ephemeral,
         activeToolboxIds: message.toolboxes,
-        activeSkillId: message.skillId
+        activeSkillId: message.skillId,
+        workspaceId: message.workspaceId
       });
 
       const isCommandIntercepted = await this.commandExecutor.executeLine(
@@ -266,59 +270,61 @@ export class FreyaAgentService {
     prompt: string,
     options?: { providerId?: string; modelId?: string; attachments?: FreyaAttachment[]; toolboxes?: string[]; skillId?: string; ephemeral?: boolean; }
   ): Promise<string> {
-    const ctrl = new AbortController();
-    const key = `${parentSessionId}_sub_${childSessionId}`;
-    this.abortControllers.set(key, ctrl);
+    return runInExecutionContext({ sessionId: childSessionId }, async () => {
+      const ctrl = new AbortController();
+      const key = `${parentSessionId}_sub_${childSessionId}`;
+      this.abortControllers.set(key, ctrl);
 
-    const startTime = Date.now();
-    try {
-      const parentSession = await this.sessionManager.getOrCreate(parentSessionId);
-      const isEphemeral = options?.ephemeral !== undefined ? options.ephemeral : !!parentSession.ephemeral;
-
-      const session = await this.sessionManager.createSession(childSessionId, { 
-        parentId: parentSessionId, 
-        prompt,
-        providerId: options?.providerId,
-        modelId: options?.modelId,
-        activeToolboxIds: options?.toolboxes,
-        activeSkillId: options?.skillId,
-        ephemeral: isEphemeral
-      });
-
-      const attachments = options?.attachments || [];
-      await preprocessAttachments(attachments, this.context, this.promptRegistry, {
-        modelId: options?.modelId || session.modelId,
-        providerId: options?.providerId || session.providerId,
-        preprocessContext: { currentUserText: prompt }
-      });
-
-      const userMsg: LLMMessage = { role: 'user', content: prompt, timestamp: Date.now() };
-      if (attachments.length > 0) {
-        userMsg.attachments = attachments;
-      }
-      await this.sessionManager.appendMessage(childSessionId, userMsg);
-
-      const replyMessage = await this.agentExecutor.run(childSessionId, {
-        signal: ctrl.signal,
-        providerId: options?.providerId,
-        modelId: options?.modelId
-      });
-
-      const durationMs = Date.now() - startTime;
-      await this.sessionManager.updateSession(childSessionId, { status: 'completed', durationMs });
-      return replyMessage.content;
-    } catch (err: any) {
-      const durationMs = Date.now() - startTime;
-      await this.sessionManager.updateSession(childSessionId, { status: 'failed', durationMs });
-      throw err;
-    } finally {
-      this.abortControllers.delete(key);
+      const startTime = Date.now();
       try {
-        await this.sessionManager.flushSession(childSessionId);
-      } catch (flushErr) {
-        this.context.logger.error(`[AgentService] Failed to flush sub-agent session ${childSessionId}:`, flushErr);
+        const parentSession = await this.sessionManager.getOrCreate(parentSessionId);
+        const isEphemeral = options?.ephemeral !== undefined ? options.ephemeral : !!parentSession.ephemeral;
+
+        const session = await this.sessionManager.createSession(childSessionId, {
+          parentId: parentSessionId,
+          prompt,
+          providerId: options?.providerId,
+          modelId: options?.modelId,
+          activeToolboxIds: options?.toolboxes,
+          activeSkillId: options?.skillId,
+          ephemeral: isEphemeral
+        });
+
+        const attachments = options?.attachments || [];
+        await preprocessAttachments(attachments, this.context, this.promptRegistry, {
+          modelId: options?.modelId || session.modelId,
+          providerId: options?.providerId || session.providerId,
+          preprocessContext: { currentUserText: prompt }
+        });
+
+        const userMsg: LLMMessage = { role: 'user', content: prompt, timestamp: Date.now() };
+        if (attachments.length > 0) {
+          userMsg.attachments = attachments;
+        }
+        await this.sessionManager.appendMessage(childSessionId, userMsg);
+
+        const replyMessage = await this.agentExecutor.run(childSessionId, {
+          signal: ctrl.signal,
+          providerId: options?.providerId,
+          modelId: options?.modelId
+        });
+
+        const durationMs = Date.now() - startTime;
+        await this.sessionManager.updateSession(childSessionId, { status: 'completed', durationMs });
+        return replyMessage.content;
+      } catch (err: any) {
+        const durationMs = Date.now() - startTime;
+        await this.sessionManager.updateSession(childSessionId, { status: 'failed', durationMs });
+        throw err;
+      } finally {
+        this.abortControllers.delete(key);
+        try {
+          await this.sessionManager.flushSession(childSessionId);
+        } catch (flushErr) {
+          this.context.logger.error(`[AgentService] Failed to flush sub-agent session ${childSessionId}:`, flushErr);
+        }
+        this.context.eventBus.emit('session:reply:completed', { sessionId: childSessionId });
       }
-      this.context.eventBus.emit('session:reply:completed', { sessionId: childSessionId });
-    }
+    });
   }
 }

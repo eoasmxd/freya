@@ -9,9 +9,35 @@ import type {
   Logger,
 } from '@eoasmxd/freya-sdk';
 import path from 'node:path';
-import { FREYA_APP, FREYA_HOME, FREYA_LAUNCH } from './utils/paths.js';
+import { FREYA_APP, FREYA_HOME, FREYA_LAUNCH, resolveDocDir, resolveSrcDir } from './utils/paths.js';
+import type { FreyaSessionManager } from './session/session-manager.js';
+import type { FreyaWorkspaceManager } from './workspace/workspace-manager.js';
 
-export const currentConnectionStorage = new AsyncLocalStorage<ConnectionInfo>();
+export interface ExecutionContext {
+  readonly sessionId?: string;
+  readonly connection?: Readonly<ConnectionInfo>;
+}
+
+const executionContextStorage = new AsyncLocalStorage<Readonly<ExecutionContext>>();
+
+export function runInExecutionContext<T>(
+  patch: Partial<ExecutionContext>,
+  fn: () => T
+): T {
+  const parent = executionContextStorage.getStore();
+  const next: Readonly<ExecutionContext> = Object.freeze({
+    ...parent,
+    ...patch,
+    connection: patch.connection
+      ? Object.freeze({ ...patch.connection })
+      : parent?.connection
+  });
+  return executionContextStorage.run(next, fn);
+}
+
+export function getExecutionContext(): Readonly<ExecutionContext> | undefined {
+  return executionContextStorage.getStore();
+}
 
 export function detectSystemLanguage(): string {
   const envLang = (process.env.LANG || process.env.LC_ALL || process.env.LC_MESSAGES || '').toLowerCase();
@@ -29,13 +55,20 @@ export class DefaultFreyaContext implements FreyaContext {
   config: Readonly<Record<string, any>> = {};
   llm!: ILLMService;
   http?: FreyaHttpService;
+  #sessionManager?: FreyaSessionManager;
+  #workspaceManager?: FreyaWorkspaceManager;
+
+  constructor(sessionManager?: FreyaSessionManager, workspaceManager?: FreyaWorkspaceManager) {
+    this.#sessionManager = sessionManager;
+    this.#workspaceManager = workspaceManager;
+  }
 
   getLanguage(defaultLang?: string): string {
     const configLang = this.config?.system?.language;
     if (configLang && configLang !== 'auto') {
       return configLang.toLowerCase();
     }
-    const currentConn = currentConnectionStorage.getStore();
+    const currentConn = getExecutionContext()?.connection;
     if (currentConn?.language && currentConn.language !== 'auto') {
       return currentConn.language.toLowerCase();
     }
@@ -50,17 +83,32 @@ export class DefaultFreyaContext implements FreyaContext {
   }
 
   getConnection(): ConnectionInfo | undefined {
-    return currentConnectionStorage.getStore();
+    return getExecutionContext()?.connection;
   }
 
   get paths(): FreyaPaths {
-    const configWorkspace = this.config?.workspace;
+    const sessionId = getExecutionContext()?.sessionId;
+    const workspaceId = sessionId ? this.#sessionManager?.resolveWorkspaceId(sessionId) : undefined;
     let workspaceDir = path.join(FREYA_HOME, 'workspace');
-    if (configWorkspace && typeof configWorkspace === 'string') {
-      workspaceDir = path.isAbsolute(configWorkspace)
-        ? configWorkspace
-        : path.resolve(FREYA_HOME, configWorkspace);
+    let activeWorkspace;
+
+    if (workspaceId) {
+      activeWorkspace = this.#workspaceManager?.get(workspaceId);
+      if (!activeWorkspace) {
+        throw new Error(`Temporary workspace "${workspaceId}" does not exist or has expired.`);
+      }
+      workspaceDir = activeWorkspace.dir;
+    } else {
+      const configWorkspace = this.config?.workspace;
+      if (configWorkspace && typeof configWorkspace === 'string') {
+        workspaceDir = path.isAbsolute(configWorkspace)
+          ? configWorkspace
+          : path.resolve(FREYA_HOME, configWorkspace);
+      }
     }
+
+    const srcDir = activeWorkspace?.disableSrc ? undefined : resolveSrcDir();
+    const docDir = activeWorkspace?.disableDoc ? undefined : resolveDocDir();
 
     return {
       appRoot: FREYA_APP,
@@ -68,6 +116,8 @@ export class DefaultFreyaContext implements FreyaContext {
       launchDir: FREYA_LAUNCH,
       dataDir: path.join(FREYA_HOME, 'data'),
       workspaceDir,
+      srcDir,
+      docDir,
     };
   }
 }
