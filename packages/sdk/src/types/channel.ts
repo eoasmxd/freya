@@ -13,4 +13,5 @@ export interface ChannelMessage {
   ephemeral?: boolean;
   toolboxes?: string[];
   skillId?: string;
+  workspaceId?: string;
 }

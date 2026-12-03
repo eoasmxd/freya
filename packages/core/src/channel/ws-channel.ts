@@ -9,6 +9,11 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { I18n } from '../i18n/index.js';
 import { zh } from '../i18n/locales/zh.js';
 import { en } from '../i18n/locales/en.js';
+import {
+    FreyaWorkspaceManager,
+    type CreateWorkspaceOptions,
+    type WorkspaceAutoCleanup
+} from '../workspace/workspace-manager.js';
 
 const require = createRequire(import.meta.url);
 let CORE_VERSION = '1.0.1';
@@ -25,7 +30,11 @@ const RECONNECT_TIMEOUT_MS = 30_000;
 
 const WS_UPLOAD_PATH = '/ws/upload';
 
+const WS_WORKSPACE_PATH = '/ws/workspace';
+
 const MAX_UPLOAD_SIZE = 10 * 1024 * 1024;
+
+const MAX_WORKSPACE_BODY_BYTES = 64 * 1024;
 
 const WS_MIME_MAP: Record<string, string> = {
     '.pdf': 'application/pdf',
@@ -80,11 +89,15 @@ export class FreyaWsChannel {
     private wsMetaMap = new Map<string, WsConnectionMeta>();
     private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
     private unregisterUploadApi?: () => void;
+    private unregisterWorkspaceApi?: () => void;
     private ctx?: FreyaContext;
     private isSetup = false;
     private readonly i18n = new I18n({ zh, en });
 
-    constructor(private httpServer?: http.Server) { }
+    constructor(
+        private httpServer?: http.Server,
+        private workspaceManager?: FreyaWorkspaceManager
+    ) { }
 
     async setup(ctx: FreyaContext): Promise<void> {
         if (this.isSetup) return;
@@ -96,23 +109,11 @@ export class FreyaWsChannel {
         ctx.eventBus.on('connection:event', this.handleConnectionEvent);
         ctx.eventBus.on('connection:reply:completed', this.handleConnectionReplyCompleted);
 
-        if (ctx.http && !this.unregisterUploadApi) {
-            this.unregisterUploadApi = ctx.http.registerApi(
-                WS_UPLOAD_PATH,
-                (req, res, routeContext) => this.handleUpload(req, res, routeContext),
-                { auth: true }
-            );
-        }
+        this.registerHttpApis(ctx);
     }
 
     async start(ctx: FreyaContext): Promise<void> {
-        if (ctx.http && !this.unregisterUploadApi) {
-            this.unregisterUploadApi = ctx.http.registerApi(
-                WS_UPLOAD_PATH,
-                (req, res, routeContext) => this.handleUpload(req, res, routeContext),
-                { auth: true }
-            );
-        }
+        this.registerHttpApis(ctx);
         const handleProtocols = (protocols: Set<string>) => {
             if (protocols.has('freya-auth')) return 'freya-auth';
             return false;
@@ -245,12 +246,16 @@ export class FreyaWsChannel {
                             language: msgLanguage,
                             toolboxes,
                             skillId,
-                            attachments
+                            attachments,
+                            workspaceId
                         } = payload.data || {};
 
                         const parsedToolboxes = this.parseToolboxIds(toolboxes);
                         const resolvedSkillId = typeof skillId === 'string' && skillId.trim()
                             ? skillId.trim()
+                            : undefined;
+                        const resolvedWorkspaceId = typeof workspaceId === 'string' && workspaceId.trim()
+                            ? workspaceId.trim()
                             : undefined;
                         const resolvedAttachments = this.normalizeAttachments(attachments);
 
@@ -264,6 +269,7 @@ export class FreyaWsChannel {
                             defaultLanguage: msgLanguage || meta.defaultLanguage,
                             toolboxes: parsedToolboxes.length > 0 ? parsedToolboxes : undefined,
                             skillId: resolvedSkillId,
+                            workspaceId: resolvedWorkspaceId,
                             attachments: resolvedAttachments
                         };
                         ctx.eventBus.emit('connection:message', messagePayload);
@@ -400,6 +406,10 @@ export class FreyaWsChannel {
             this.unregisterUploadApi();
             this.unregisterUploadApi = undefined;
         }
+        if (this.unregisterWorkspaceApi) {
+            this.unregisterWorkspaceApi();
+            this.unregisterWorkspaceApi = undefined;
+        }
 
         if (this.wss) {
             this.wss.close();
@@ -512,6 +522,198 @@ export class FreyaWsChannel {
         });
     }
 
+    private registerHttpApis(ctx: FreyaContext): void {
+        if (!ctx.http) {
+            return;
+        }
+        if (!this.unregisterUploadApi) {
+            this.unregisterUploadApi = ctx.http.registerApi(
+                WS_UPLOAD_PATH,
+                (req, res, routeContext) => this.handleUpload(req, res, routeContext),
+                { auth: true }
+            );
+        }
+        if (!this.unregisterWorkspaceApi) {
+            this.unregisterWorkspaceApi = ctx.http.registerApi(
+                WS_WORKSPACE_PATH,
+                (req, res, routeContext) => this.handleWorkspaceApi(req, res, routeContext),
+                { auth: true }
+            );
+        }
+    }
+
+    private sendJsonResponse(res: http.ServerResponse, statusCode: number, data: Record<string, any>): void {
+        if (res.headersSent || res.writableEnded) {
+            return;
+        }
+        res.writeHead(statusCode, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Access-Control-Allow-Origin': '*'
+        });
+        res.end(JSON.stringify(data));
+    }
+
+    private async readRequestBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        let isPayloadTooLarge = false;
+
+        await new Promise<void>((resolve, reject) => {
+            req.on('data', (chunk: Buffer) => {
+                if (isPayloadTooLarge) return;
+                totalBytes += chunk.length;
+                if (totalBytes > maxBytes) {
+                    isPayloadTooLarge = true;
+                    const err: any = new Error('Payload Too Large');
+                    err.statusCode = 413;
+                    reject(err);
+                    return;
+                }
+                chunks.push(chunk);
+            });
+            req.on('end', () => resolve());
+            req.on('error', (err) => reject(err));
+        });
+
+        return Buffer.concat(chunks);
+    }
+
+    private async readJsonBody(req: http.IncomingMessage): Promise<Record<string, any>> {
+        const rawBuffer = await this.readRequestBody(req, MAX_WORKSPACE_BODY_BYTES);
+        const raw = rawBuffer.toString('utf-8').trim();
+        if (!raw) {
+            return {};
+        }
+
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('Request body must be a JSON object');
+        }
+        return parsed as Record<string, any>;
+    }
+
+    /**
+     * 处理临时工作区创建与销毁 HTTP 接口请求。
+     * Handle HTTP API requests for temporary workspace allocation and cleanup.
+     */
+    private async handleWorkspaceApi(
+        req: http.IncomingMessage,
+        res: http.ServerResponse,
+        context: RouteContext
+    ): Promise<boolean | void> {
+        if (req.method === 'OPTIONS') {
+            res.writeHead(204, {
+                'Access-Control-Allow-Origin': '*',
+                'Access-Control-Allow-Methods': 'POST, DELETE, OPTIONS',
+                'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+            });
+            res.end();
+            return true;
+        }
+
+        if (!this.workspaceManager) {
+            this.sendJsonResponse(res, 503, { success: false, error: 'Workspace manager is unavailable' });
+            return true;
+        }
+
+        const subSegments = context.pathname
+            .slice(WS_WORKSPACE_PATH.length)
+            .split('/')
+            .map((s) => s.trim())
+            .filter(Boolean);
+
+        if (req.method === 'POST') {
+            if (subSegments.length > 0) {
+                this.sendJsonResponse(res, 404, { success: false, error: 'Endpoint not found' });
+                return true;
+            }
+
+            let body: Record<string, any>;
+            try {
+                body = await this.readJsonBody(req);
+            } catch (err: any) {
+                const status = err?.statusCode === 413 ? 413 : 400;
+                this.sendJsonResponse(res, status, { success: false, error: err?.message || 'Invalid JSON payload' });
+                if (status === 413 && !req.destroyed) {
+                    req.destroy();
+                }
+                return true;
+            }
+
+            const options: CreateWorkspaceOptions = {};
+            if (body.disableSrc !== undefined) {
+                if (typeof body.disableSrc !== 'boolean') {
+                    this.sendJsonResponse(res, 400, { success: false, error: 'disableSrc must be a boolean' });
+                    return true;
+                }
+                options.disableSrc = body.disableSrc;
+            }
+            if (body.disableDoc !== undefined) {
+                if (typeof body.disableDoc !== 'boolean') {
+                    this.sendJsonResponse(res, 400, { success: false, error: 'disableDoc must be a boolean' });
+                    return true;
+                }
+                options.disableDoc = body.disableDoc;
+            }
+            if (body.autoCleanup !== undefined) {
+                if (body.autoCleanup !== 'manual' && body.autoCleanup !== 'on_session_complete') {
+                    this.sendJsonResponse(res, 400, {
+                        success: false,
+                        error: 'autoCleanup must be "manual" or "on_session_complete"'
+                    });
+                    return true;
+                }
+                options.autoCleanup = body.autoCleanup as WorkspaceAutoCleanup;
+            }
+            if (body.ttlMs !== undefined) {
+                if (typeof body.ttlMs !== 'number' || !Number.isFinite(body.ttlMs) || body.ttlMs <= 0) {
+                    this.sendJsonResponse(res, 400, { success: false, error: 'ttlMs must be a positive number' });
+                    return true;
+                }
+                options.ttlMs = body.ttlMs;
+            }
+
+            const summary = await this.workspaceManager.create(options);
+            this.sendJsonResponse(res, 200, { success: true, data: summary });
+            return true;
+        }
+
+        if (req.method === 'DELETE') {
+            if (subSegments.length > 1) {
+                this.sendJsonResponse(res, 404, { success: false, error: 'Endpoint not found' });
+                return true;
+            }
+            const rawId = subSegments[0] || context.query.get('workspaceId') || '';
+            let workspaceId = rawId.trim();
+            try {
+                workspaceId = decodeURIComponent(workspaceId);
+            } catch { }
+
+            if (!workspaceId) {
+                this.sendJsonResponse(res, 400, { success: false, error: 'Missing workspaceId' });
+                return true;
+            }
+
+            const deleted = await this.workspaceManager.delete(workspaceId);
+            if (!deleted) {
+                this.sendJsonResponse(res, 404, { success: false, error: 'Workspace not found or expired' });
+                return true;
+            }
+
+            this.sendJsonResponse(res, 200, {
+                success: true,
+                data: {
+                    workspaceId,
+                    deleted: true
+                }
+            });
+            return true;
+        }
+
+        this.sendJsonResponse(res, 405, { success: false, error: 'Method Not Allowed' });
+        return true;
+    }
+
     /**
      * 处理 HTTP 文件上传接口请求。
      * Handle HTTP file upload endpoint request.
@@ -525,71 +727,54 @@ export class FreyaWsChannel {
             res.writeHead(204, {
                 'Access-Control-Allow-Origin': '*',
                 'Access-Control-Allow-Methods': 'POST, OPTIONS',
-                'Access-Control-Allow-Headers': 'Content-Type, X-File-Name, Authorization'
+                'Access-Control-Allow-Headers': 'Content-Type, X-File-Name, X-Workspace-Id, Authorization'
             });
             res.end();
             return true;
         }
 
         if (req.method !== 'POST') {
-            res.writeHead(405, {
-                'Content-Type': 'application/json; charset=utf-8',
-                'Access-Control-Allow-Origin': '*'
-            });
-            res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+            this.sendJsonResponse(res, 405, { error: 'Method Not Allowed' });
             return true;
         }
 
         if (!this.ctx) {
-            res.writeHead(500, {
-                'Content-Type': 'application/json; charset=utf-8',
-                'Access-Control-Allow-Origin': '*'
-            });
-            res.end(JSON.stringify({ error: 'Context not initialized' }));
+            this.sendJsonResponse(res, 500, { error: 'Context not initialized' });
             return true;
         }
 
-        const chunks: Buffer[] = [];
-        let totalSize = 0;
-        let isPayloadTooLarge = false;
+        const headerWorkspaceId = req.headers['x-workspace-id'];
+        const rawWorkspaceId = context.query.get('workspaceId') || (typeof headerWorkspaceId === 'string' ? headerWorkspaceId : '');
+        const workspaceId = rawWorkspaceId.trim() || undefined;
 
-        try {
-            await new Promise<void>((resolve, reject) => {
-                req.on('data', (chunk: Buffer) => {
-                    if (isPayloadTooLarge) return;
-                    totalSize += chunk.length;
-                    if (totalSize > MAX_UPLOAD_SIZE) {
-                        isPayloadTooLarge = true;
-                        reject(new Error('Payload Too Large'));
-                        return;
-                    }
-                    chunks.push(chunk);
-                });
-                req.on('end', () => resolve());
-                req.on('error', (err) => reject(err));
-            });
-        } catch (err: any) {
-            const isTooLarge = err.message === 'Payload Too Large' || isPayloadTooLarge;
-            if (!res.headersSent && !res.writableEnded) {
-                res.writeHead(isTooLarge ? 413 : 400, {
-                    'Content-Type': 'application/json; charset=utf-8',
-                    'Access-Control-Allow-Origin': '*'
-                });
-                res.end(JSON.stringify({ error: err.message || 'Upload failed' }));
+        let targetWorkspaceDir: string;
+        let uploadSubDir = 'cache/ws';
+        if (workspaceId) {
+            const workspace = this.workspaceManager?.get(workspaceId);
+            if (!workspace) {
+                this.sendJsonResponse(res, 404, { success: false, error: 'Workspace not found or expired' });
+                return true;
             }
+            targetWorkspaceDir = workspace.dir;
+            uploadSubDir = 'uploads';
+        } else {
+            targetWorkspaceDir = this.ctx.paths.workspaceDir;
+        }
+
+        let rawBuffer: Buffer;
+        try {
+            rawBuffer = await this.readRequestBody(req, MAX_UPLOAD_SIZE);
+        } catch (err: any) {
+            const isTooLarge = err?.statusCode === 413 || err?.message === 'Payload Too Large';
+            this.sendJsonResponse(res, isTooLarge ? 413 : 400, { error: err?.message || 'Upload failed' });
             if (isTooLarge && !req.destroyed) {
                 req.destroy();
             }
             return true;
         }
 
-        const rawBuffer = Buffer.concat(chunks);
         if (rawBuffer.length === 0) {
-            res.writeHead(400, {
-                'Content-Type': 'application/json; charset=utf-8',
-                'Access-Control-Allow-Origin': '*'
-            });
-            res.end(JSON.stringify({ error: 'Empty file payload' }));
+            this.sendJsonResponse(res, 400, { error: 'Empty file payload' });
             return true;
         }
 
@@ -602,20 +787,12 @@ export class FreyaWsChannel {
             const boundaryMatch = contentType.match(/boundary=([^;]+)/i);
             const boundary = boundaryMatch ? boundaryMatch[1].trim().replace(/^["']|["']$/g, '') : '';
             if (!boundary) {
-                res.writeHead(400, {
-                    'Content-Type': 'application/json; charset=utf-8',
-                    'Access-Control-Allow-Origin': '*'
-                });
-                res.end(JSON.stringify({ error: 'Missing boundary in multipart request' }));
+                this.sendJsonResponse(res, 400, { error: 'Missing boundary in multipart request' });
                 return true;
             }
             const parsed = this.parseMultipartFormData(rawBuffer, boundary);
             if (!parsed) {
-                res.writeHead(400, {
-                    'Content-Type': 'application/json; charset=utf-8',
-                    'Access-Control-Allow-Origin': '*'
-                });
-                res.end(JSON.stringify({ error: 'Invalid multipart payload or missing file' }));
+                this.sendJsonResponse(res, 400, { error: 'Invalid multipart payload or missing file' });
                 return true;
             }
             fileBuffer = parsed.data;
@@ -669,7 +846,7 @@ export class FreyaWsChannel {
         const finalType: 'image' | 'file' = isImage ? 'image' : 'file';
 
         try {
-            const cacheDir = path.resolve(this.ctx.paths.workspaceDir, 'cache/ws');
+            const cacheDir = path.resolve(targetWorkspaceDir, uploadSubDir);
             await fs.mkdir(cacheDir, { recursive: true });
 
             const safeOriginalName = path.basename(originalFileName)
@@ -680,32 +857,23 @@ export class FreyaWsChannel {
             const targetFilePath = path.join(cacheDir, safeFileName);
             await fs.writeFile(targetFilePath, fileBuffer);
 
-            const relativePath = `cache/ws/${safeFileName}`;
+            const relativePath = `${uploadSubDir}/${safeFileName}`;
 
-            res.writeHead(200, {
-                'Content-Type': 'application/json; charset=utf-8',
-                'Access-Control-Allow-Origin': '*'
-            });
-            res.end(JSON.stringify({
+            this.sendJsonResponse(res, 200, {
                 success: true,
                 data: {
                     type: finalType,
                     fileName: safeOriginalName,
                     mimeType: finalMimeType,
                     path: relativePath,
-                    size: fileBuffer.length
+                    size: fileBuffer.length,
+                    ...(workspaceId ? { workspaceId } : {})
                 }
-            }));
+            });
             return true;
         } catch (err: any) {
             this.ctx.logger.error(`[WsChannel] Failed to save uploaded file: ${err.message}`);
-            if (!res.headersSent && !res.writableEnded) {
-                res.writeHead(500, {
-                    'Content-Type': 'application/json; charset=utf-8',
-                    'Access-Control-Allow-Origin': '*'
-                });
-                res.end(JSON.stringify({ error: 'Failed to save file' }));
-            }
+            this.sendJsonResponse(res, 500, { error: 'Failed to save file' });
             return true;
         }
     }

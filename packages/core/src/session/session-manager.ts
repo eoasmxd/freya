@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import type { FreyaPromptRegistry } from '../prompt/prompt-registry.js';
 import type { FreyaToolRegistry } from '../tools/tool-registry.js';
 import type { FreyaSkillRegistry } from '../skill/skill-registry.js';
+import type { FreyaWorkspaceManager } from '../workspace/workspace-manager.js';
 import { SessionCompactor } from './compactor.js';
 import { FreyaSessionPersistence } from './persistence.js';
 import type { Session, SessionIndex } from './types.js';
@@ -30,11 +31,32 @@ export class FreyaSessionManager {
 
     constructor(
         private toolRegistry?: FreyaToolRegistry,
-        private skillRegistry?: FreyaSkillRegistry
+        private skillRegistry?: FreyaSkillRegistry,
+        private workspaceManager?: FreyaWorkspaceManager
     ) { }
 
     findIndexById(id: string): SessionIndex | undefined {
         return Array.from(this.sessionIndices.values()).find(idx => idx.id === id);
+    }
+
+    resolveWorkspaceId(sessionId: string): string | undefined {
+        const visited = new Set<string>();
+        let currentId: string | null | undefined = sessionId;
+
+        while (currentId && !visited.has(currentId)) {
+            visited.add(currentId);
+            const active = this.sessions.get(currentId);
+            const record: SessionIndex | undefined = (active && !active.archived) ? active : this.findIndexById(currentId);
+            if (!record || record.archived) {
+                return undefined;
+            }
+            if (record.workspaceId) {
+                return record.workspaceId;
+            }
+            currentId = record.parentId;
+        }
+
+        return undefined;
     }
 
     /**
@@ -69,8 +91,30 @@ export class FreyaSessionManager {
 
         context.eventBus.on('session:reply:completed', (payload: { sessionId: string }) => {
             const cached = this.sessions.get(payload.sessionId);
+            const index = this.findIndexById(payload.sessionId);
+            const workspaceId = cached?.workspaceId ?? index?.workspaceId;
             if (cached?.ephemeral) {
                 this.sessions.delete(payload.sessionId);
+            }
+            if (workspaceId) {
+                this.workspaceManager?.cleanupOnSessionComplete(workspaceId).then((cleaned) => {
+                    if (!cleaned) {
+                        return;
+                    }
+                    const currentSession = this.sessions.get(payload.sessionId);
+                    if (currentSession?.workspaceId === workspaceId) {
+                        currentSession.workspaceId = undefined;
+                    }
+                    const currentIndex = this.findIndexById(payload.sessionId);
+                    if (currentIndex?.workspaceId === workspaceId) {
+                        currentIndex.workspaceId = undefined;
+                        if (!currentIndex.ephemeral) {
+                            this.saveIndex().catch(() => { });
+                        }
+                    }
+                }).catch((err) => {
+                    this.logger?.warn(`[SessionManager] Failed to cleanup workspace "${workspaceId}" on session complete:`, err);
+                });
             }
         });
 
@@ -113,6 +157,7 @@ export class FreyaSessionManager {
             totalTokens: extra.totalTokens,
             cost: extra.cost,
             ephemeral: extra.ephemeral,
+            workspaceId: extra.workspaceId,
         };
         this.sessions.set(id, session);
 
@@ -138,6 +183,7 @@ export class FreyaSessionManager {
             totalTokens: session.totalTokens,
             cost: session.cost,
             ephemeral: session.ephemeral,
+            workspaceId: session.workspaceId,
         };
         this.sessionIndices.set(uuid, idx);
 
@@ -180,6 +226,7 @@ export class FreyaSessionManager {
             totalTokens: idx.totalTokens,
             cost: idx.cost,
             ephemeral: idx.ephemeral,
+            workspaceId: idx.workspaceId,
         };
         this.sessions.set(id, session);
         this.logger?.info(`[SessionManager] Lazy loaded session: ${id}`);
@@ -254,7 +301,8 @@ export class FreyaSessionManager {
         return true;
     }
 
-    async getOrCreate(id: string, options?: { ephemeral?: boolean; activeToolboxIds?: string[]; activeSkillId?: string }): Promise<Session> {
+    async getOrCreate(id: string, options?: { ephemeral?: boolean; activeToolboxIds?: string[]; activeSkillId?: string; workspaceId?: string }): Promise<Session> {
+        const workspaceId = options?.workspaceId?.trim() || undefined;
         const index = this.findIndexById(id);
         if (index && !index.archived) {
             try {
@@ -262,6 +310,10 @@ export class FreyaSessionManager {
                 if (options?.ephemeral !== undefined) {
                     session.ephemeral = options.ephemeral;
                     index.ephemeral = options.ephemeral;
+                }
+                if (workspaceId && session.workspaceId !== workspaceId) {
+                    session.workspaceId = workspaceId;
+                    index.workspaceId = workspaceId;
                 }
                 if (options?.activeToolboxIds && options.activeToolboxIds.length > 0) {
                     const validIds = this.filterValidToolboxIds(options.activeToolboxIds);
@@ -296,7 +348,8 @@ export class FreyaSessionManager {
             archived: false,
             ephemeral: options?.ephemeral,
             activeToolboxIds: initialToolboxes,
-            activeSkillId: initialSkillId
+            activeSkillId: initialSkillId,
+            workspaceId
         });
         if (!session.ephemeral) {
             await this.persistSession(session);
@@ -485,7 +538,7 @@ export class FreyaSessionManager {
         return this.persistence.loadSnapshot(session.uuid, snapId);
     }
 
-    async createSession(id: string, options?: { parentId?: string; prompt?: string; providerId?: string; modelId?: string; activeSkillId?: string; history?: LLMMessage[]; activeToolboxIds?: string[]; ephemeral?: boolean }): Promise<Session> {
+    async createSession(id: string, options?: { parentId?: string; prompt?: string; providerId?: string; modelId?: string; activeSkillId?: string; history?: LLMMessage[]; activeToolboxIds?: string[]; ephemeral?: boolean; workspaceId?: string }): Promise<Session> {
         const session = this.newSession(id, crypto.randomUUID(), {
             parentId: options?.parentId,
             prompt: options?.prompt,
@@ -496,7 +549,8 @@ export class FreyaSessionManager {
             status: options?.parentId ? 'running' : undefined,
             startTime: options?.parentId ? Date.now() : undefined,
             durationMs: options?.parentId ? 0 : undefined,
-            ephemeral: options?.ephemeral
+            ephemeral: options?.ephemeral,
+            workspaceId: options?.workspaceId
         });
 
         if (options?.history) {
